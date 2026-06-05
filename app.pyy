@@ -1,0 +1,111 @@
+import streamlit as st
+import struct
+import base64
+import qrcode
+import yt_dlp
+import librosa
+import numpy as np
+import re
+import io
+from io import BytesIO
+
+st.set_page_config(page_title="NUX Multi-Preset Cloud Profiler", layout="wide")
+st.title("🎸 NUX Mighty Lite BT MKII - Multi-Preset Cloud Profiler")
+st.write("Paste a YouTube link below. The cloud server will analyze the audio timeline and generate distinct preset QR codes.")
+
+url_input = st.text_input("Enter YouTube URL:", placeholder="https://www.youtube.com/watch?v=...")
+
+def classify_tone_tag(gain, tone_tilt):
+    if gain < 55: return "CLEAN"
+    elif gain >= 55 and tone_tilt < 65: return "RHYTHM"
+    else: return "LEAD"
+
+if st.button("Analyze Track Timeline"):
+    if not url_input.strip():
+        st.error("Please provide a valid link.")
+    else:
+        with st.spinner("Cloud server downloading and analyzing track layout..."):
+            try:
+                # 1. Cloud-side streaming extraction configuration
+                ydl_opts = {
+                    'format': 'bestaudio/best',
+                    'outtmpl': '/tmp/%(id)s.%(ext)s',
+                    'quiet': True,
+                    'noplaylist': True
+                }
+                
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url_input, download=True)
+                    video_title = info.get('title', 'TonePreset')
+                    file_path = ydl.prepare_filename(info)
+                
+                # Sanitize naming configuration maps
+                base_name = re.sub(r'[\\/*?:"<>| ]', "", video_title)[:6] or "Tone"
+                
+                # 2. Sequential Waveform Processing in Cloud RAM
+                y, sr = librosa.load(file_path, sr=22050)
+                window_size = int(10 * sr) # 10-second blocks
+                distinct_presets = {}
+                
+                for start_idx in range(0, len(y), window_size):
+                    chunk = y[start_idx:start_idx + window_size]
+                    if len(chunk) < (sr * 2): continue
+                    
+                    flatness = np.mean(librosa.feature.spectral_flatness(y=chunk))
+                    gain_val = int(np.clip(flatness * 127 * 14, 35, 115))
+                    
+                    centroid = np.mean(librosa.feature.spectral_centroid(y=chunk, sr=sr))
+                    tone_tilt = np.clip((centroid / 3000) * 127, 20, 110)
+                    
+                    param_tuple = (gain_val, 85, int(127 - tone_tilt * 0.5), int(110 - tone_tilt * 0.2), int(tone_tilt * 0.9), int(tone_tilt * 0.7))
+                    
+                    # De-duplication check logic
+                    if param_tuple in distinct_presets.values(): continue
+                    
+                    tag = classify_tone_tag(gain_val, tone_tilt)
+                    if tag not in distinct_presets:
+                        distinct_presets[tag] = param_tuple
+                
+                # Clean up cloud server temporary files instantly
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                
+                # 3. Present Results to User Interface
+                st.success(f"Profiling complete. Found {len(distinct_presets)} unique guitar settings!")
+                
+                cols = st.columns(len(distinct_presets))
+                for idx, (tag, dsp_parameters) in enumerate(distinct_presets.items()):
+                    preset_suffix_name = f"{base_name}_{tag}"[:10]
+                    
+                    # 4. Strict 64-byte structural handshake assembly
+                    packet = b'\x13\x01\x00\x09' 
+                    packet += struct.pack('<BBBBBB', *dsp_parameters)
+                    packet += b'\x00' * 10  
+                    packet += preset_suffix_name.encode('ascii', 'ignore').ljust(10, b'\x00')[:10]
+                    packet = packet.ljust(62, b'\x00') 
+                    
+                    # Checksum Layer
+                    crc = 0xFFFF
+                    for byte in packet:
+                        crc ^= byte
+                        for _ in range(8):
+                            if crc & 1: crc = (crc >> 1) ^ 0xA001
+                            else: crc >>= 1
+                    packet += struct.pack('<H', crc)
+                    
+                    uri = f"nux://MightyAmp:{base64.b64encode(packet).decode('utf-8')}"
+                    
+                    # Convert generated imagery to runtime memory bytes for browser download buttons
+                    qr_data = qrcode.make(uri)
+                    img_buffer = BytesIO()
+                    qr_data.save(img_buffer, format="PNG")
+                    img_bytes = img_buffer.getvalue()
+                    
+                    with cols[idx]:
+                        st.subheader(f"🎛️ {tag} Tone")
+                        st.image(img_bytes, width=200)
+                        st.caption(f"Gain: {dsp_parameters[0]} | Bass: {dsp_parameters[2]} | Treble: {dsp_parameters[4]}")
+                        st.download_button(label=f"Download {tag} QR", data=img_bytes, file_name=f"NUX_{preset_suffix_name}.png", mime="image/png")
+                        
+            except Exception as e:
+                st.error(f"Cloud Processing Error: Make sure video is accessible. Details: {str(e)}")
